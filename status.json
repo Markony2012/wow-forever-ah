@@ -1,0 +1,49 @@
+{
+ "run_utc": "2026-12-16T14:34:14+00:00",
+ "errors": [],
+ "houses": {
+  "110": {
+   "listings": 205021,
+   "items": 7325,
+   "had_previous": false
+  },
+  "111": {
+   "listings": 208522,
+   "items": 7369,
+   "had_previous": false
+  },
+  "112": {
+   "listings": 0,
+   "items": 0,
+   "had_previous": false
+  },
+  "119": {
+   "listings": 56854,
+   "items": 5816,
+   "had_previous": false
+  },
+  "123": {
+   "listings": 53794,
+   "items": 5733,
+   "had_previous": false
+  }
+ },
+ "ruleset_used": 1,
+ "house_names": {
+  "110": "Alliance Auction House",
+  "111": "Alliance Auction House",
+  "112": "Alliance Auction House",
+  "113": "Horde Auction House",
+  "114": "Horde Auction House",
+  "115": "Horde Auction House",
+  "116": "Blackwater Auction House",
+  "117": "Blackwater Auction House",
+  "118": "Blackwater Auction House",
+  "119": "Alliance Auction House",
+  "120": "Horde Auction House",
+  "121": "Blackwater Auction House",
+  "123": "Alliance Auction House",
+  "124": "Horde Auction House",
+  "125": "Blackwater Auction House"
+ }
+}
