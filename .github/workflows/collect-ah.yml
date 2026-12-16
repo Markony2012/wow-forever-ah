@@ -1,0 +1,223 @@
+name: collect-ah
+
+on:
+  schedule:
+    - cron: "37 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: collect-ah
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore last snapshot
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: ah-state-${{ github.run_id }}
+          restore-keys: ah-state-
+
+      - name: Collect auction data
+        env:
+          BNET_CLIENT_ID: ${{ secrets.BNET_CLIENT_ID }}
+          BNET_CLIENT_SECRET: ${{ secrets.BNET_CLIENT_SECRET }}
+          HOUSES: ${{ vars.HOUSES }}
+        run: |
+          python3 - <<'PY'
+          import os, json, time, gzip, base64, urllib.request, urllib.parse, urllib.error
+          import datetime, pathlib, traceback, csv, io
+
+          REGION = "us"
+          NS = f"dynamic-forever-{REGION}"
+          API = f"https://{REGION}.api.blizzard.com"
+          ONLY_HOUSES = [h.strip() for h in os.environ.get("HOUSES", "").split(",") if h.strip()]
+          STATE = pathlib.Path(os.environ.get("STATE_DIR", "state"))
+          STATE.mkdir(exist_ok=True)
+
+          now = datetime.datetime.now(datetime.timezone.utc)
+          stamp = now.strftime("%Y-%m-%dT%H")
+          day_dir = pathlib.Path("data") / now.strftime("%Y-%m-%d")
+          meta_dir = pathlib.Path("meta")
+          status = {"run_utc": now.isoformat(timespec="seconds"), "errors": [], "houses": {}}
+          TOK = None
+
+
+          def token():
+              data = urllib.parse.urlencode({"grant_type": "client_credentials"}).encode()
+              req = urllib.request.Request("https://oauth.battle.net/token", data=data)
+              cred = f"{os.environ['BNET_CLIENT_ID']}:{os.environ['BNET_CLIENT_SECRET']}"
+              req.add_header("Authorization", "Basic " + base64.b64encode(cred.encode()).decode())
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.load(r)["access_token"]
+
+
+          def get(path):
+              q = urllib.parse.urlencode({"namespace": NS, "locale": "en_US"})
+              url = f"{API}{path}{'&' if '?' in path else '?'}{q}"
+              last = None
+              for i in range(3):
+                  try:
+                      req = urllib.request.Request(url, headers={"Authorization": "Bearer " + TOK, "Accept-Encoding": "gzip"})
+                      with urllib.request.urlopen(req, timeout=180) as r:
+                          body = r.read()
+                          if r.headers.get("Content-Encoding") == "gzip":
+                              body = gzip.decompress(body)
+                      return json.loads(body)
+                  except urllib.error.HTTPError as e:
+                      last = f"HTTP {e.code} on {path}"
+                      if e.code in (400, 401, 403, 404):
+                          break
+                  except Exception as e:
+                      last = f"{type(e).__name__} on {path}: {e}"
+                  time.sleep(5 * (i + 1))
+              raise RuntimeError(last)
+
+
+          def first_id_list(obj):
+              """Return the first list of dicts that carry an 'id' (index responses vary in key name)."""
+              if isinstance(obj, dict):
+                  for k, v in obj.items():
+                      if k == "_links":
+                          continue
+                      if isinstance(v, list) and v and isinstance(v[0], dict) and "id" in v[0]:
+                          return v
+                  for v in obj.values():
+                      if isinstance(v, (dict, list)):
+                          r = first_id_list(v)
+                          if r:
+                              return r
+              return []
+
+
+          def name_of(d):
+              n = d.get("name")
+              if isinstance(n, dict):
+                  n = n.get("en_US") or next(iter(n.values()), "")
+              return n or ""
+
+
+          def wquant(pairs, q):
+              """Quantity-weighted quantile of (price, qty) pairs."""
+              pairs = sorted(pairs)
+              total = sum(n for _, n in pairs)
+              if not total:
+                  return ""
+              target, run = total * q, 0
+              for p, n in pairs:
+                  run += n
+                  if run >= target:
+                      return p
+              return pairs[-1][0]
+
+
+          def norm(a, kind):
+              item = a.get("item", {})
+              iid = item.get("id") if isinstance(item, dict) else item
+              qty = a.get("quantity", 1) or 1
+              unit = a.get("unit_price")
+              if unit is None:
+                  bo = a.get("buyout")
+                  unit = bo // qty if bo else None
+              return a.get("id"), iid, qty, unit, a.get("time_left", ""), kind
+
+
+          def collect_house(rid, hid):
+              rows = []
+              try:
+                  c = get(f"/data/wow/ruleset/{rid}/auctions/{hid}/commodities")
+                  rows += [norm(a, "c") for a in c.get("auctions", [])]
+              except Exception as e:
+                  status["errors"].append(f"house {hid} commodities: {e}")
+              try:
+                  h = get(f"/data/wow/ruleset/{rid}/auctions/{hid}")
+                  if isinstance(h.get("auctions"), list):
+                      rows += [norm(a, "i") for a in h["auctions"]]
+              except Exception as e:
+                  status["errors"].append(f"house {hid} items: {e}")
+              rows = [r for r in rows if r[1] is not None and r[3] is not None]
+
+              # Rough sell-speed: listings present last run, gone now, and not about to expire.
+              prev_f = STATE / f"last_{hid}.json.gz"
+              prev = json.loads(gzip.decompress(prev_f.read_bytes())) if prev_f.exists() else None
+              current_ids = {str(r[0]) for r in rows if r[0] is not None}
+              gone = {}
+              if prev:
+                  for aid, (iid, qty, tl) in prev.items():
+                      if aid not in current_ids and tl != "SHORT":
+                          gone[iid] = gone.get(iid, 0) + qty
+              prev_f.write_bytes(gzip.compress(json.dumps(
+                  {str(r[0]): [r[1], r[2], r[4]] for r in rows if r[0] is not None}).encode()))
+
+              by_item = {}
+              for _, iid, qty, unit, _, kind in rows:
+                  by_item.setdefault((iid, kind), []).append((unit, qty))
+              buf = io.StringIO()
+              w = csv.writer(buf)
+              w.writerow(["item_id", "kind", "listings", "qty", "min", "p10", "median", "gone_qty"])
+              for (iid, kind), pairs in sorted(by_item.items()):
+                  w.writerow([iid, kind, len(pairs), sum(n for _, n in pairs), min(p for p, _ in pairs),
+                              wquant(pairs, 0.10), wquant(pairs, 0.5),
+                              gone.get(iid, 0) if prev is not None else ""])
+              day_dir.mkdir(parents=True, exist_ok=True)
+              (day_dir / f"{stamp}_h{hid}.csv.gz").write_bytes(gzip.compress(buf.getvalue().encode()))
+              status["houses"][str(hid)] = {"listings": len(rows), "items": len(by_item), "had_previous": prev is not None}
+
+
+          def main():
+              global TOK
+              TOK = token()
+              meta_dir.mkdir(exist_ok=True)
+              rs_index = get("/data/wow/ruleset/index")
+              (meta_dir / "rulesets.json").write_text(json.dumps(rs_index, indent=1))
+              rulesets = first_id_list(rs_index)
+              if not rulesets:
+                  raise RuntimeError("no rulesets found in index")
+              rid = rulesets[0]["id"]
+              houses_index = get(f"/data/wow/ruleset/{rid}/auctions/")
+              (meta_dir / "houses.json").write_text(json.dumps(houses_index, indent=1))
+              houses = first_id_list(houses_index)
+              status["ruleset_used"] = rid
+              status["house_names"] = {str(h["id"]): name_of(h) for h in houses}
+              if ONLY_HOUSES:
+                  pick = [h for h in houses if str(h["id"]) in ONLY_HOUSES]
+              else:
+                  pick = [h for h in houses if "alliance" in json.dumps(h).lower()] or houses
+              for h in pick:
+                  collect_house(rid, h["id"])
+
+
+          try:
+              main()
+          except Exception:
+              status["errors"].append(traceback.format_exc())
+          pathlib.Path("status.json").write_text(json.dumps(status, indent=1))
+          if status["errors"]:
+              print("\n".join(status["errors"]))
+              raise SystemExit(1)
+          PY
+
+      - name: Save last snapshot
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: ah-state-${{ github.run_id }}
+
+      - name: Commit
+        if: always()
+        run: |
+          git config user.name "ah-bot"
+          git config user.email "ah-bot@users.noreply.github.com"
+          git add -A data meta status.json 2>/dev/null || git add -A status.json
+          git commit -m "AH snapshot $(date -u +%FT%H)" || exit 0
+          git pull --rebase
+          git push
