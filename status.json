@@ -1,15 +1,15 @@
 {
- "run_utc": "2026-12-19T08:30:52+00:00",
+ "run_utc": "2026-12-19T14:34:51+00:00",
  "errors": [],
  "houses": {
   "110": {
-   "listings": 280507,
-   "items": 7418,
+   "listings": 206153,
+   "items": 7344,
    "had_previous": true
   },
   "111": {
-   "listings": 310595,
-   "items": 7464,
+   "listings": 222288,
+   "items": 7389,
    "had_previous": true
   },
   "112": {
@@ -18,13 +18,13 @@
    "had_previous": true
   },
   "119": {
-   "listings": 78728,
-   "items": 6269,
+   "listings": 57722,
+   "items": 5996,
    "had_previous": true
   },
   "123": {
-   "listings": 74964,
-   "items": 6061,
+   "listings": 54778,
+   "items": 5753,
    "had_previous": true
   }
  },
